@@ -1,0 +1,384 @@
+/*
+ * Starlink-Connected Remote LANs Simulation with NetAnim
+ * 
+ * Topology:
+ * 
+ *   SALES LAN (192.168.10.0/24)              HR LAN (192.168.20.0/24)
+ *   
+ *   PC1 ---|                            |--- PC10
+ *   PC2 ---|                            |--- PC11
+ *   PC3 ---| Switch0 --- Router0        |--- PC12
+ *   PC4 ---|  (CSMA)      (Dish)        |--- PC13
+ *   PC5 ---|                            |--- PC14
+ *           |                            |
+ *           |       10.1.1.0/30          |     10.1.2.0/30
+ *           |    P2P (Starlink)          |   P2P (Starlink)
+ *           |    30-60ms latency         |   30-60ms latency
+ *           |    200 Mbps                |   200 Mbps
+ *           |                            |
+ *           └─────► Starlink Gateway ◄───┘
+ *                   (Satellite)
+ *                   (10.0.0.1)
+ * 
+ * Features:
+ * - Two remote LANs connected via Starlink satellite
+ * - High latency (30-60ms), high bandwidth (200 Mbps)
+ * - ICMP ping tests between LANs
+ * - UDP echo application for traffic generation
+ * - PCAP tracing enabled on all links
+ * - NetAnim XML output for visualization
+ */
+
+#include "ns3/core-module.h"
+#include "ns3/network-module.h"
+#include "ns3/internet-module.h"
+#include "ns3/point-to-point-module.h"
+#include "ns3/csma-module.h"
+#include "ns3/applications-module.h"
+#include "ns3/ipv4-global-routing-helper.h"
+#include "ns3/netanim-module.h"
+
+using namespace ns3;
+
+NS_LOG_COMPONENT_DEFINE("StarlinkLanSimulation");
+
+int main(int argc, char *argv[])
+{
+    // Simulation parameters
+    double simTime = 30.0;  // seconds
+    uint32_t numPcsPerLan = 5;
+    bool verbose = true;
+    bool enablePcap = true;
+    bool enableNetAnim = true;
+    
+    // Starlink link parameters
+    std::string starlinkDataRate = "200Mbps";
+    uint32_t starlinkDelayMs = 45;  // Average Starlink latency (30-60ms range)
+    
+    CommandLine cmd;
+    cmd.AddValue("simTime", "Simulation time in seconds", simTime);
+    cmd.AddValue("verbose", "Enable verbose logging", verbose);
+    cmd.AddValue("pcap", "Enable PCAP tracing", enablePcap);
+    cmd.AddValue("netanim", "Enable NetAnim output", enableNetAnim);
+    cmd.AddValue("delay", "Starlink delay in ms", starlinkDelayMs);
+    cmd.Parse(argc, argv);
+    
+    if (verbose)
+    {
+        LogComponentEnable("UdpEchoClientApplication", LOG_LEVEL_INFO);
+        LogComponentEnable("UdpEchoServerApplication", LOG_LEVEL_INFO);
+    }
+    
+    NS_LOG_INFO("Creating Starlink-Connected Remote LANs Topology");
+    
+    // ========== Create Nodes ==========
+    
+    // LAN 1 (Sales) nodes
+    NodeContainer salesPcs;
+    salesPcs.Create(numPcsPerLan);
+    
+    Ptr<Node> salesRouter = CreateObject<Node>();
+    
+    // LAN 2 (HR) nodes
+    NodeContainer hrPcs;
+    hrPcs.Create(numPcsPerLan);
+    
+    Ptr<Node> hrRouter = CreateObject<Node>();
+    
+    // Starlink satellite gateway
+    Ptr<Node> starlinkGateway = CreateObject<Node>();
+    
+    NS_LOG_INFO("Created " << numPcsPerLan << " PCs per LAN, 2 routers, 1 Starlink gateway");
+    
+    // ========== Create LAN Networks (CSMA for Switch) ==========
+    
+    CsmaHelper csma;
+    csma.SetChannelAttribute("DataRate", StringValue("1Gbps"));
+    csma.SetChannelAttribute("Delay", TimeValue(NanoSeconds(6560)));  // LAN latency
+    
+    // Sales LAN: Connect PCs to router (router acts as switch connection point)
+    NodeContainer salesLan;
+    salesLan.Add(salesRouter);
+    salesLan.Add(salesPcs);
+    NetDeviceContainer salesLanDevices = csma.Install(salesLan);
+    
+    // HR LAN: Connect PCs to router
+    NodeContainer hrLan;
+    hrLan.Add(hrRouter);
+    hrLan.Add(hrPcs);
+    NetDeviceContainer hrLanDevices = csma.Install(hrLan);
+    
+    NS_LOG_INFO("Created CSMA LANs for Sales and HR");
+    
+    // ========== Create Starlink Point-to-Point Links ==========
+    
+    PointToPointHelper starlinkP2P;
+    starlinkP2P.SetDeviceAttribute("DataRate", StringValue(starlinkDataRate));
+    starlinkP2P.SetChannelAttribute("Delay", TimeValue(MilliSeconds(starlinkDelayMs)));
+    
+    // Sales Router <-> Starlink Gateway
+    NodeContainer salesToSatellite;
+    salesToSatellite.Add(salesRouter);
+    salesToSatellite.Add(starlinkGateway);
+    NetDeviceContainer salesSatelliteDevices = starlinkP2P.Install(salesToSatellite);
+    
+    // HR Router <-> Starlink Gateway
+    NodeContainer hrToSatellite;
+    hrToSatellite.Add(hrRouter);
+    hrToSatellite.Add(starlinkGateway);
+    NetDeviceContainer hrSatelliteDevices = starlinkP2P.Install(hrToSatellite);
+    
+    NS_LOG_INFO("Created Starlink P2P links with " << starlinkDelayMs << "ms delay");
+    
+    // ========== Install Internet Stack ==========
+    
+    InternetStackHelper stack;
+    stack.Install(salesPcs);
+    stack.Install(hrPcs);
+    stack.Install(salesRouter);
+    stack.Install(hrRouter);
+    stack.Install(starlinkGateway);
+    
+    NS_LOG_INFO("Installed Internet stack on all nodes");
+    
+    // ========== Assign IP Addresses ==========
+    
+    Ipv4AddressHelper address;
+    
+    // Sales LAN: 192.168.10.0/24
+    address.SetBase("192.168.10.0", "255.255.255.0");
+    Ipv4InterfaceContainer salesLanInterfaces = address.Assign(salesLanDevices);
+    
+    // HR LAN: 192.168.20.0/24
+    address.SetBase("192.168.20.0", "255.255.255.0");
+    Ipv4InterfaceContainer hrLanInterfaces = address.Assign(hrLanDevices);
+    
+    // Sales Router <-> Starlink Gateway: 10.1.1.0/30
+    address.SetBase("10.1.1.0", "255.255.255.252");
+    Ipv4InterfaceContainer salesSatelliteInterfaces = address.Assign(salesSatelliteDevices);
+    
+    // HR Router <-> Starlink Gateway: 10.1.2.0/30
+    address.SetBase("10.1.2.0", "255.255.255.252");
+    Ipv4InterfaceContainer hrSatelliteInterfaces = address.Assign(hrSatelliteDevices);
+    
+    NS_LOG_INFO("Assigned IP addresses to all interfaces");
+    
+    // ========== Enable Global Routing ==========
+    
+    Ipv4GlobalRoutingHelper::PopulateRoutingTables();
+    
+    NS_LOG_INFO("Populated global routing tables");
+    
+    // ========== Create Applications ==========
+    
+    // UDP Echo Server on HR PC 0 (192.168.20.2)
+    uint16_t echoPort = 9;
+    UdpEchoServerHelper echoServer(echoPort);
+    ApplicationContainer serverApps = echoServer.Install(hrPcs.Get(0));
+    serverApps.Start(Seconds(1.0));
+    serverApps.Stop(Seconds(simTime));
+    
+    // UDP Echo Client on Sales PC 0 (192.168.10.2) -> HR PC 0
+    UdpEchoClientHelper echoClient(hrLanInterfaces.GetAddress(1), echoPort);
+    echoClient.SetAttribute("MaxPackets", UintegerValue(100));
+    echoClient.SetAttribute("Interval", TimeValue(Seconds(0.5)));
+    echoClient.SetAttribute("PacketSize", UintegerValue(1024));
+    
+    ApplicationContainer clientApps = echoClient.Install(salesPcs.Get(0));
+    clientApps.Start(Seconds(2.0));
+    clientApps.Stop(Seconds(simTime));
+    
+    NS_LOG_INFO("Installed UDP Echo applications (Sales PC0 -> HR PC0)");
+    
+    // Additional traffic: Sales PC 1 -> HR PC 1
+    UdpEchoClientHelper echoClient2(hrLanInterfaces.GetAddress(2), echoPort);
+    echoClient2.SetAttribute("MaxPackets", UintegerValue(50));
+    echoClient2.SetAttribute("Interval", TimeValue(Seconds(1.0)));
+    echoClient2.SetAttribute("PacketSize", UintegerValue(512));
+    
+    UdpEchoServerHelper echoServer2(echoPort);
+    ApplicationContainer serverApps2 = echoServer2.Install(hrPcs.Get(1));
+    serverApps2.Start(Seconds(1.0));
+    serverApps2.Stop(Seconds(simTime));
+    
+    ApplicationContainer clientApps2 = echoClient2.Install(salesPcs.Get(1));
+    clientApps2.Start(Seconds(3.0));
+    clientApps2.Stop(Seconds(simTime));
+    
+    NS_LOG_INFO("Installed additional UDP Echo applications (Sales PC1 -> HR PC1)");
+    
+    // ========== Configure NetAnim Positions and Visualization ==========
+    
+    if (enableNetAnim)
+    {
+        // Set node positions for NetAnim visualization
+        
+        // Sales LAN - Left side
+        AnimationInterface::SetConstantPosition(salesRouter, 10, 50);
+        AnimationInterface::SetConstantPosition(salesPcs.Get(0), 5, 20);   // PC1
+        AnimationInterface::SetConstantPosition(salesPcs.Get(1), 5, 35);   // PC2
+        AnimationInterface::SetConstantPosition(salesPcs.Get(2), 5, 50);   // PC3
+        AnimationInterface::SetConstantPosition(salesPcs.Get(3), 5, 65);   // PC4
+        AnimationInterface::SetConstantPosition(salesPcs.Get(4), 5, 80);   // PC5
+        
+        // Starlink Gateway - Center
+        AnimationInterface::SetConstantPosition(starlinkGateway, 50, 50);
+        
+        // HR LAN - Right side
+        AnimationInterface::SetConstantPosition(hrRouter, 90, 50);
+        AnimationInterface::SetConstantPosition(hrPcs.Get(0), 95, 20);  // PC10
+        AnimationInterface::SetConstantPosition(hrPcs.Get(1), 95, 35);  // PC11
+        AnimationInterface::SetConstantPosition(hrPcs.Get(2), 95, 50);  // PC12
+        AnimationInterface::SetConstantPosition(hrPcs.Get(3), 95, 65);  // PC13
+        AnimationInterface::SetConstantPosition(hrPcs.Get(4), 95, 80);  // PC14
+    }
+    
+    // ========== Enable Tracing ==========
+    
+    if (enablePcap)
+    {
+        // PCAP on Starlink links (most interesting traffic)
+        starlinkP2P.EnablePcap("starlink-sales", salesSatelliteDevices.Get(0), true);
+        starlinkP2P.EnablePcap("starlink-hr", hrSatelliteDevices.Get(0), true);
+        
+        // PCAP on LAN interfaces (optional - can generate large files)
+        csma.EnablePcap("sales-lan", salesLanDevices.Get(1), true);  // PC0 on Sales
+        csma.EnablePcap("hr-lan", hrLanDevices.Get(1), true);        // PC0 on HR
+        
+        NS_LOG_INFO("PCAP tracing enabled on Starlink and LAN interfaces");
+    }
+    
+    // ASCII tracing
+    AsciiTraceHelper ascii;
+    starlinkP2P.EnableAsciiAll(ascii.CreateFileStream("starlink-lan.tr"));
+    
+    // ========== Print Routing Tables ==========
+    
+    Ptr<OutputStreamWrapper> routingStream = Create<OutputStreamWrapper>("starlink-routing.txt", std::ios::out);
+    Ipv4GlobalRoutingHelper::PrintRoutingTableAllAt(Seconds(1.0), routingStream);
+    
+    // ========== Print Network Information ==========
+    
+    std::cout << "\n========================================\n";
+    std::cout << "  Starlink LAN-to-LAN Simulation\n";
+    std::cout << "========================================\n\n";
+    
+    std::cout << "Sales LAN (192.168.10.0/24):\n";
+    std::cout << "  Router: " << salesLanInterfaces.GetAddress(0) << "\n";
+    for (uint32_t i = 0; i < numPcsPerLan; ++i)
+    {
+        std::cout << "  PC" << i << ": " << salesLanInterfaces.GetAddress(i + 1) << "\n";
+    }
+    
+    std::cout << "\nHR LAN (192.168.20.0/24):\n";
+    std::cout << "  Router: " << hrLanInterfaces.GetAddress(0) << "\n";
+    for (uint32_t i = 0; i < numPcsPerLan; ++i)
+    {
+        std::cout << "  PC" << (i + 10) << ": " << hrLanInterfaces.GetAddress(i + 1) << "\n";
+    }
+    
+    std::cout << "\nStarlink Links:\n";
+    std::cout << "  Sales Router <-> Gateway: " << salesSatelliteInterfaces.GetAddress(0) 
+              << " <-> " << salesSatelliteInterfaces.GetAddress(1) << "\n";
+    std::cout << "  HR Router <-> Gateway: " << hrSatelliteInterfaces.GetAddress(0) 
+              << " <-> " << hrSatelliteInterfaces.GetAddress(1) << "\n";
+    
+    std::cout << "\nStarlink Parameters:\n";
+    std::cout << "  Data Rate: " << starlinkDataRate << "\n";
+    std::cout << "  Latency: " << starlinkDelayMs << " ms (each direction)\n";
+    std::cout << "  Round-trip latency: ~" << (starlinkDelayMs * 2) << " ms\n";
+    
+    std::cout << "\nApplications:\n";
+    std::cout << "  UDP Echo: Sales PC0 (192.168.10.2) -> HR PC0 (192.168.20.2)\n";
+    std::cout << "  UDP Echo: Sales PC1 (192.168.10.3) -> HR PC1 (192.168.20.3)\n";
+    
+    std::cout << "\nSimulation Duration: " << simTime << " seconds\n";
+    std::cout << "========================================\n\n";
+    
+    // ========== Create NetAnim Animation ==========
+    
+    AnimationInterface* anim = nullptr;
+    if (enableNetAnim)
+    {
+        anim = new AnimationInterface("starlink-lan-animation.xml");
+        
+        // Set node descriptions
+        anim->UpdateNodeDescription(salesRouter, "Sales Router");
+        anim->UpdateNodeDescription(starlinkGateway, "Starlink Gateway");
+        anim->UpdateNodeDescription(hrRouter, "HR Router");
+        
+        for (uint32_t i = 0; i < numPcsPerLan; ++i)
+        {
+            anim->UpdateNodeDescription(salesPcs.Get(i), "Sales-PC" + std::to_string(i));
+            anim->UpdateNodeDescription(hrPcs.Get(i), "HR-PC" + std::to_string(i + 10));
+        }
+        
+        // Set node colors
+        // Sales LAN - Blue
+        anim->UpdateNodeColor(salesRouter, 0, 0, 255);
+        for (uint32_t i = 0; i < numPcsPerLan; ++i)
+        {
+            anim->UpdateNodeColor(salesPcs.Get(i), 100, 149, 237);  // Cornflower blue
+        }
+        
+        // Starlink Gateway - Red (satellite)
+        anim->UpdateNodeColor(starlinkGateway, 255, 0, 0);
+        
+        // HR LAN - Green
+        anim->UpdateNodeColor(hrRouter, 0, 255, 0);
+        for (uint32_t i = 0; i < numPcsPerLan; ++i)
+        {
+            anim->UpdateNodeColor(hrPcs.Get(i), 144, 238, 144);  // Light green
+        }
+        
+        // Set node sizes
+        anim->UpdateNodeSize(salesRouter->GetId(), 3.0, 3.0);
+        anim->UpdateNodeSize(starlinkGateway->GetId(), 4.0, 4.0);  // Larger for satellite
+        anim->UpdateNodeSize(hrRouter->GetId(), 3.0, 3.0);
+        
+        for (uint32_t i = 0; i < numPcsPerLan; ++i)
+        {
+            anim->UpdateNodeSize(salesPcs.Get(i)->GetId(), 2.0, 2.0);
+            anim->UpdateNodeSize(hrPcs.Get(i)->GetId(), 2.0, 2.0);
+        }
+        
+        // Enable packet metadata for better visualization
+        anim->EnablePacketMetadata(true);
+        
+        NS_LOG_INFO("NetAnim animation configured");
+    }
+    
+    // ========== Run Simulation ==========
+    
+    NS_LOG_INFO("Starting simulation...");
+    
+    Simulator::Stop(Seconds(simTime));
+    Simulator::Run();
+    
+    NS_LOG_INFO("Simulation completed");
+    
+    Simulator::Destroy();
+    
+    if (anim != nullptr)
+    {
+        delete anim;
+    }
+    
+    std::cout << "\n========================================\n";
+    std::cout << "  Simulation Complete!\n";
+    std::cout << "========================================\n";
+    std::cout << "Output files generated:\n";
+    std::cout << "  - starlink-sales-*.pcap (Sales-to-Satellite traffic)\n";
+    std::cout << "  - starlink-hr-*.pcap (HR-to-Satellite traffic)\n";
+    std::cout << "  - sales-lan-*.pcap (Sales LAN traffic)\n";
+    std::cout << "  - hr-lan-*.pcap (HR LAN traffic)\n";
+    std::cout << "  - starlink-lan.tr (ASCII trace)\n";
+    std::cout << "  - starlink-routing.txt (Routing tables)\n";
+    if (enableNetAnim)
+    {
+        std::cout << "  - starlink-lan-animation.xml (NetAnim file)\n";
+    }
+    std::cout << "========================================\n\n";
+    
+    return 0;
+}
